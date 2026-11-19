@@ -12,21 +12,21 @@ import copy
 import logging
 from ruamel.yaml import YAML
 
-from .libs.config import Config
-from .libs.logger import setup_logger
-from .libs.result import TuningResult
-from .libs import exporter
+from libs.config import Config
+from libs.logger import setup_logger
+from libs.result import TuningResult
+from libs import exporter
 
 # 1D modules
-from .libs.loader import DataLoader1D
-from .libs.utils import compute_difference, apply_imbalance_correction, apply_temperature_correction
-from .libs.utils import build_targets_1d, log_targets_1d
-from .libs.tuner import Tuner1D
+from libs.loader import DataLoader1D
+from libs.utils import compute_difference, apply_imbalance_correction, apply_temperature_correction
+from libs.utils import build_targets_1d, log_targets_1d
+from libs.tuner import Tuner1D
 
 # 2D Modules
-from .libs.loader import DataLoader2D
-from .libs.tuner import Tuner2D
-from .libs.utils import save_diagnostic_maps, get_region_mask, autodetect_experiment_years
+from libs.loader import DataLoader2D
+from libs.tuner import Tuner2D
+from libs.utils import save_diagnostic_maps, get_region_mask, autodetect_experiment_years
 
 def run_1d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     """

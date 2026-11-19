@@ -146,7 +146,8 @@ def compare_with_reference(all_data: Dict[str, Dict[str, float]],
     
     results = {}
     
-    for param in all_params:
+    #for param in all_params:
+    for param in ref_dict.keys():
         param_values = {}
         
         for tag, file_data in all_data.items():
@@ -161,11 +162,13 @@ def compare_with_reference(all_data: Dict[str, Dict[str, float]],
         min_value = param_values[min_tag]
         max_value = param_values[max_tag]
         
-        ref_value = ref_dict.get(param)
+        print(param, ref_dict.get(param))
+        ref_value = float(ref_dict.get(param))
         changed_from_ref = {}
         
         if ref_value is not None:
             for tag, value in param_values.items():
+                print(tag, value, ref_value)
                 if abs(value - ref_value) > 1e-10:  # Account for floating point precision
                     changed_from_ref[tag] = {
                         'current': value,
@@ -457,9 +460,12 @@ def main():
     if ref_tag is None:
         raise ValueError('No reference exp found! Automatic recognition may fail if the reference exp was run with different parameters than specified in the config file. Set it manually running: python sensitivity.py ref_tag -c config.yml')
 
+    print('Ref exp: ', ref_tag)
+    
     if tunsets:
         print("Comparing parameters with reference...")
-        pardict = compare_with_reference(tunsets, reference_dict)
+        #pardict = compare_with_reference(tunsets, reference_dict)
+        pardict = compare_with_reference(tunsets, tunsets[ref_tag])
         print_summary(pardict, show_unchanged=True)
     else:
         print("No YAML files were successfully loaded.")
@@ -487,6 +493,7 @@ def main():
     targets = ['net_toa', 'rsnt', 'rlnt', 'swcf', 'lwcf', 'rsns', 'rlns', 'hfss', 'hfls', 'net_sfc', 'toamsfc'] # could be specified in the config?
     parnames = reference_dict.keys()
     sensitivity = {}
+    print('Reference params: ',parnames)
 
     for parnam in parnames:
         if parnam not in pardict: 
