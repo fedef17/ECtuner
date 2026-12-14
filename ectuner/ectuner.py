@@ -10,6 +10,7 @@ import os
 import argparse
 import copy
 import logging
+import numpy as np
 from ruamel.yaml import YAML
 
 from libs.config import Config
@@ -156,7 +157,22 @@ def run_2d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     alpha_val = config.get('spatial_tuning.alpha', 0.0)
     metric_val = config.get('spatial_tuning.metric', 'l2').lower()
     method = config.get('args.method') or 'dual_annealing'
-    tuner = Tuner2D(inc=inc_val, penalty=penalty_val, alpha=alpha_val, metric=metric_val, logger=logger)
+    # New normalized-cost objective (see Tuner2D):
+    #   obj = alpha*(G/G0) + beta*(S/S0) + gamma*(P/P0)
+    # beta = spatial weight (defaults to 1 - alpha), gamma = penalty weight
+    # (replaces args.penalty). If args.gamma is not set, legacy objective is used.
+    beta_val = config.get('args.beta', None)
+    gamma_val = config.get('args.gamma', None)
+    tuner = Tuner2D(inc=inc_val, penalty=penalty_val, alpha=alpha_val, metric=metric_val,
+                    logger=logger, beta=beta_val, gamma=gamma_val)
+    if gamma_val is not None:
+        beta_show = beta_val if beta_val is not None else 1.0 - alpha_val
+        logger.info(f"Objective: alpha(G/G0) + beta(S/S0) + gamma(P/P0) with "
+                    f"alpha={alpha_val}, beta={float(beta_show):g}, gamma={float(gamma_val):g}")
+    # Optimizer robustness knobs (dual_annealing): number of stochastic
+    # restarts (seeds base+i) and iterations per restart.
+    tuner.maxiter_da = int(config.get('args.maxiter', 1000))
+    tuner.n_restarts = int(config.get('args.n_restarts', 1))
     tuner.custom_inc = custom_inc_val
     tuner.bounds_around = config.get('args.bounds_around', 'current')
     param_names, current_values = loader.load_params()
@@ -199,6 +215,8 @@ def run_2d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     )
     
     return result
+
+
 
 def parse_arguments():
     """Parses CLI arguments using subparsers for 1D and 2D modes."""

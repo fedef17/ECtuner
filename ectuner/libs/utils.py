@@ -269,21 +269,34 @@ def regrid_to_regular_smm_safe(
     if 'lat' in ds_averaged.coords and 'lon' in ds_averaged.coords and 'cell' not in ds_averaged.dims:
         return ds_averaged
 
-    ds_raw = xr.open_dataset(raw_file_path)
-    t_dim = 'time_counter' if 'time_counter' in ds_raw.dims else 'time'
-    source_grid = ds_raw.isel({t_dim: 0}) 
-
-    if 'lat' in source_grid.coords: source_grid.lat.attrs['units'] = 'degrees_north'
-    if 'lon' in source_grid.coords: source_grid.lon.attrs['units'] = 'degrees_east'
+    # Pass the raw file PATH as source grid (same approach as
+    # ece-diags/check_multiexp/check_run.py). Passing an in-memory xarray
+    # Dataset makes CDO lose the vertex/bounds consistency ("Inconsistent
+    # variable definition for bounds_lat/lon"), so conservative methods
+    # (ycon/con) silently produce all-NaN output.
+    source_grid = raw_file_path
 
     try:
         weights = cdo_generate_weights(source_grid, target_grid=target_grid, method=method)
     except Exception as e:
         logging.warning(f"Regridding method '{method}' failed ({e}). Falling back to 'bil'...")
         weights = cdo_generate_weights(source_grid, target_grid=target_grid, method='bil')
-    
+
     regridder = Regridder(weights=weights)
-    return regridder.regrid(ds_averaged)
+    out = regridder.regrid(ds_averaged)
+
+    # Guard: a broken source grid makes ycon silently return all-NaN
+    # (no exception raised). Fail loudly instead of writing bad maps to cache.
+    import numpy as np
+    for v in out.data_vars:
+        if not np.isfinite(out[v].values).any():
+            raise ValueError(
+                f"regrid_to_regular_smm_safe: variable '{v}' is all-NaN after "
+                f"regridding with method={method!r} from {raw_file_path}. "
+                f"The source grid is likely not understood by CDO; check the "
+                f"raw file format (unstructured grids need cell corners/bounds)."
+            )
+    return out
 
 
 def save_diagnostic_maps(

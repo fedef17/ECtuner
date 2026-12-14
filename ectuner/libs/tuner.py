@@ -188,12 +188,76 @@ class BaseTuner(ABC):
                 "method": "L-BFGS-B", 
                 "options": {"ftol": 1e-12, "gtol": 1e-12, "maxls": 50}
             }
-            result = optimize.dual_annealing(
-                self._objective_function, 
-                bounds=self.bounds,
-                minimizer_kwargs=m_kwargs,
-                maxiter=1000, seed=self.seed
-            )
+            # Robustness: dual_annealing is stochastic. For the (convex,
+            # piecewise-linear) l1 objective, different annealing runs can land on
+            # different points of an optimal flat face -> non-monotonic-looking
+            # results for the same hyperparameters. Run several restarts
+            # (seeds = base_seed + i if a seed is set) and keep the best, then
+            # polish it locally so the solution is fully (locally) converged.
+            maxiter = int(getattr(self, 'maxiter_da', 1000))
+            n_restarts = max(1, int(getattr(self, 'n_restarts', 1)))
+            seeds = ([None] * n_restarts if self.seed is None
+                     else [self.seed + i for i in range(n_restarts)])
+            self._da_restarts_log = []
+            # Tie-break for near-degenerate optimal faces (piecewise-linear l1
+            # objective): among restarts on the (near-)optimal value, prefer the
+            # one with the smallest parameter penalty P. Tuner2D exposes it as
+            # self._tiebreak; other tuners skip the tie-break.
+            tiebreak = getattr(self, '_tiebreak', None)
+            self.logger.info(f"Dual-annealing: {n_restarts} restart(s), maxiter={maxiter}, seeds={seeds}")
+            best = None
+            for i, s in enumerate(seeds):
+                r_i = optimize.dual_annealing(
+                    self._objective_function,
+                    bounds=self.bounds,
+                    minimizer_kwargs=m_kwargs,
+                    maxiter=maxiter, seed=s
+                )
+                anneal_obj = float(r_i.fun)
+                # local polish; keep the better of the two points
+                pol = optimize.minimize(
+                    self._objective_function, r_i.x, method='L-BFGS-B',
+                    bounds=self.bounds, options=m_kwargs['options'])
+                pol_obj = float(pol.fun) if np.isfinite(pol.fun) else float('inf')
+                obj_i = min(anneal_obj, pol_obj)
+                x_i = pol.x if obj_i < anneal_obj else r_i.x
+                tb_i = float(tiebreak(np.asarray(x_i))) if tiebreak is not None else 0.0
+                self._da_restarts_log.append({
+                    'restart': i, 'seed': s, 'objective': obj_i,
+                    'anneal_obj': anneal_obj, 'polish_obj': pol_obj, 'penalty_P': tb_i,
+                    'polish_success': bool(pol.success),
+                    'nit': int(r_i.nit), 'nfev': int(r_i.nfev)})
+                key_i = (obj_i, tb_i)
+                if best is None or key_i < (best['objective'], best['penalty_P']):
+                    best = {'x': np.asarray(x_i), 'objective': obj_i, 'penalty_P': tb_i}
+                if obj_i < anneal_obj:
+                    self.logger.info(f"  restart {i} (seed={s}): polish improved {anneal_obj:.6f} -> {pol_obj:.6f}")
+            best_x, best_obj = best['x'], best['objective']
+            objs = [d['objective'] for d in self._da_restarts_log]
+            self._da_spread_pct = (max(objs) / min(objs) - 1.0) * 100.0 if min(objs) > 0 else float('inf')
+            self.logger.info("Dual-annealing restarts (polished, best kept):")
+            for d in self._da_restarts_log:
+                tag = '  <-- best' if abs(d['objective'] - best_obj) < 1e-12 else ''
+                self.logger.info("  restart %d (seed=%s): anneal %.6f | polished %.6f, nit %d, nfev %d%s",
+                                 d['restart'], d['seed'], d['anneal_obj'], d['objective'], d['nit'], d['nfev'], tag)
+            if self._da_spread_pct > 1.0:
+                self.logger.warning(
+                    f"Polished restart spread {self._da_spread_pct:.3f}%: restarts landed on "
+                    f"different local optima. Objective value is reliable (convex problem, "
+                    f"all near-global); the exact parameter point may sit on an optimal flat face.")
+            elif len(objs) > 1:
+                self.logger.info(f"Polished restart spread {self._da_spread_pct:.4f}%: converged robustly.")
+            self._da_polish = {
+                'objective': best_obj,
+                'improved': bool(any(d['polish_obj'] < d['anneal_obj'] - 1e-12 for d in self._da_restarts_log)),
+                'success': bool(all(d['polish_success'] for d in self._da_restarts_log)),
+            }
+            # run_optimizer's contract is `return result.x` (shared below);
+            # return the polished best point via a light result wrapper.
+            class _R: pass
+            result = _R()
+            result.x = best_x
+            result.fun = float(best_obj)
         elif method == 'differential_evolution':
             result = optimize.differential_evolution(
                 self._objective_function, 
@@ -448,26 +512,41 @@ class Tuner2D(BaseTuner):
     the cost function across thousands of grid points simultaneously.
     """
 
-    def __init__(self, inc: float, penalty: float, alpha: float, metric: str, logger: Any) -> None:
+    def __init__(self, inc: float, penalty: float, alpha: float, metric: str, logger: Any,
+                 beta: 'Optional[float]' = None, gamma: 'Optional[float]' = None) -> None:
         """
         Initializes the 2D Tuner.
 
         Args:
             inc: Fractional maximum parameter change relative to the current value.
-            penalty: Penalty weight for distance from reference parameters.
-            alpha: Blending weight between spatial error (0.0) and global error (1.0).
+            penalty: Legacy penalty weight for distance from reference parameters
+                     (used only if gamma is None).
+            alpha: Weight of the GLOBAL cost.
+            beta: Weight of the SPATIAL cost. Defaults to (1 - alpha).
+            gamma: Weight of the parameter penalty (drift from reference).
+                   If set, the objective is computed on costs NORMALIZED by their
+                   initial (zero-change) value:
+                       obj = alpha*(G/G0) + beta*(S/S0) + gamma*(P/P0)
+                   If None, the legacy objective is used:
+                       obj = (1-alpha)*S + alpha*G + penalty*P
             metric: Error metric to compute ('l2'/'rmse' for RMSE, 'l1'/'mae' for MAE).
             logger: The configured logger instance.
         """
         super().__init__(inc, penalty, logger)
         self.alpha = float(alpha)
+        self.beta = float(beta) if beta is not None else (1.0 - self.alpha)
+        self.gamma = float(gamma) if gamma is not None else None
         self.metric = normalize_metric(metric)
+        self.normalization = self.gamma is not None
 
         self.bias_flat = {}
         self.sens_matrices_spatial = {}
         self.sens_matrices_global = {}
         self.weights_vector_var = {}
         self.mask_2d: Any = None
+        # Initial (zero-change) costs, populated by prepare_data, used to
+        # normalize the objective when gamma is set.
+        self.cost0 = {'spatial': 0.0, 'global': 0.0, 'penalty': 0.0}
     
     def _apply_frozen_shift(self) -> None:
         """
@@ -550,44 +629,92 @@ class Tuner2D(BaseTuner):
             self.sens_matrices_spatial[var] = np.column_stack(slopes)
             self.sens_matrices_global[var] = self.sens_matrices_spatial[var]  # stesso array, mai modificato in place
 
-    def _objective_function(self, changes: np.ndarray) -> float:
-        """
-        Fast numpy-based hybrid cost function combining spatial and global errors.
-        """
-        total_error = 0.0
-        
+        # Initial (zero-change) costs of the tuned simulation; denominators of the
+        # normalized objective (used when gamma is set).
+        S0 = 0.0
+        G0 = 0.0
         for var in self.target_vars:
             w_flux = self.weights_flux.get(var, 0.0)
-            if w_flux <= 0: continue
-                
+            if w_flux <= 0:
+                continue
             w_v = self.weights_vector_var[var]
-            
+            if self.metric == 'l2':
+                c_s = np.average(self.bias_flat[var] ** 2, weights=w_v)
+                c_g = np.average(self.bias_flat[var], weights=w_v) ** 2
+            else:
+                c_s = np.average(np.abs(self.bias_flat[var]), weights=w_v)
+                c_g = np.abs(np.average(self.bias_flat[var], weights=w_v))
+            S0 += w_flux * c_s
+            G0 += w_flux * c_g
+        P0 = 0.0
+        for p in self.opt_params:
+            refv = self.ref_params[p]
+            if refv == 0:
+                continue
+            P0 += ((refv - self.current_values[p]) / refv) ** 2
+        self.cost0 = {'spatial': float(S0), 'global': float(G0), 'penalty': float(P0)}
+        self.logger.info(f"Initial costs (zero change): spatial {S0:.4f} | global {G0:.4f} | penalty {P0:.4f}")
+
+    def _decomposed_costs(self, changes: np.ndarray) -> 'tuple[float, float, float]':
+        """
+        Returns (spatial_total, global_total, param_penalty) for the given
+        parameter changes, with the same per-variable/parameter definitions
+        used by Tuner1D/Tuner2D (weights, metric, free params only).
+        """
+        S_tot = 0.0
+        G_tot = 0.0
+        for var in self.target_vars:
+            w_flux = self.weights_flux.get(var, 0.0)
+            if w_flux <= 0:
+                continue
+
+            w_v = self.weights_vector_var[var]
             delta_pred_spatial = np.dot(self.sens_matrices_spatial[var], changes)
             residual_spatial = self.bias_flat[var] + delta_pred_spatial
-            
-            sens_global_mean = np.average(self.sens_matrices_global[var], axis=0, weights=w_v)
-            bias_global_init = np.average(self.bias_flat[var], weights=w_v)
-            bias_global_final = bias_global_init + np.dot(sens_global_mean, changes)
 
-            
-            if self.metric == 'l2': #MSE (Mean Squared Error) 
-                cost_spatial = np.average(residual_spatial**2, weights=w_v) #MSE
-                cost_global = bias_global_final**2 
-            else: #caso lineare (MAE), Entrambi i costi sono in W/m²: penalizza errori in modo proporzionale
-                cost_spatial = np.average(np.abs(residual_spatial), weights=w_v)
-                cost_global = np.abs(bias_global_final)
-                
-            var_error = (1.0 - self.alpha) * cost_spatial + self.alpha * cost_global
-            total_error += w_flux * var_error
-            
-        param_penalty = 0.0
+            sens_global_mean = np.average(self.sens_matrices_global[var], axis=0, weights=w_v)
+            bias_global_final = np.average(self.bias_flat[var], weights=w_v) + np.dot(sens_global_mean, changes)
+
+            if self.metric == 'l2':  # MSE
+                S_tot += w_flux * np.average(residual_spatial ** 2, weights=w_v)
+                G_tot += w_flux * bias_global_final ** 2
+            else:  # MAE, W/m^2
+                S_tot += w_flux * np.average(np.abs(residual_spatial), weights=w_v)
+                G_tot += w_flux * np.abs(bias_global_final)
+
+        P = 0.0
         for i, p in enumerate(self.opt_params):
-            ref_val = self.ref_params[p]
-            if ref_val != 0:
-                new_val = self.current_values[p] + changes[i]
-                param_penalty += ((ref_val - new_val) / ref_val) ** 2
-                             
-        return total_error + (param_penalty * self.penalty)
+            refv = self.ref_params[p]
+            if refv != 0:
+                newv = self.current_values[p] + changes[i]
+                P += ((refv - newv) / refv) ** 2
+
+        return S_tot, G_tot, P
+
+    def _objective_function(self, changes: np.ndarray) -> float:
+        """
+        Hybrid cost function combining spatial and global errors.
+
+        With gamma set (normalized mode):
+            obj = alpha*(G/G0) + beta*(S/S0) + gamma*(P/P0)
+        where S0, G0, P0 are the initial (zero-change) spatial cost, global cost
+        and parameter penalty of the tuned simulation, alpha weights the global
+        cost, beta (= 1 - alpha by default) the spatial cost, and gamma the
+        penalty. Each term therefore counts as a fraction of the initial cost.
+
+        Legacy mode (gamma None):
+            obj = (1-alpha)*S + alpha*G + penalty*P
+        """
+        S, G, P = self._decomposed_costs(changes)
+
+        if self.gamma is not None:
+            c0 = self.cost0
+            s0 = c0['spatial'] if c0['spatial'] > 0 else 1.0
+            g0 = c0['global'] if c0['global'] > 0 else 1.0
+            p0 = c0['penalty'] if c0['penalty'] > 0 else 1.0
+            return self.alpha * (G / g0) + self.beta * (S / s0) + self.gamma * (P / p0)
+
+        return (1.0 - self.alpha) * S + self.alpha * G + self.penalty * P
 
     def optimize(self, method: str = 'dual_annealing') -> TuningResult:
         """
@@ -600,6 +727,10 @@ class Tuner2D(BaseTuner):
             An object containing all spatial and global metrics, along with 
             the calculated optimal parameters.
         """
+        # Tie-break on near-degenerate optimal faces: smallest parameter penalty
+        # (see BaseTuner.run_optimizer dual_annealing branch).
+        self._tiebreak = lambda ch: float(self._decomposed_costs(np.asarray(ch))[2])
+
         free_changes = self.run_optimizer(method)
         
         initial_guess_free = np.zeros(len(self.opt_params))
@@ -623,11 +754,61 @@ class Tuner2D(BaseTuner):
 
         self._record_run_info(result, free_changes)
         result.metrics['alpha'] = self.alpha
+        result.metrics['beta'] = self.beta
+        result.metrics['gamma'] = self.gamma
         result.metrics['metric_name'] = self.metric
         result.metrics['penalty'] = self.penalty
         result.metrics['inc'] = self.inc
         result.metrics['bounds_around'] = self.bounds_around
         result.metrics['score_init'] = score_init
+        result.metrics['spatial_cost_init_obj'] = self.cost0['spatial']
+        result.metrics['global_cost_init_obj'] = self.cost0['global']
+        result.metrics['penalty_init_obj'] = self.cost0['penalty']
+
+        # Convergence robustness (dual_annealing restarts + local polish)
+        rlog = getattr(self, '_da_restarts_log', None)
+        if rlog:
+            result.metrics['n_restarts'] = len(rlog)
+            result.metrics['restart_objs'] = [d['objective'] for d in rlog]
+            result.metrics['restart_nit'] = [d['nit'] for d in rlog]
+            result.metrics['restart_nfev'] = [d['nfev'] for d in rlog]
+            result.metrics['restart_seeds'] = [d['seed'] for d in rlog]
+            result.metrics['restart_objs_raw'] = [d.get('anneal_obj', d['objective']) for d in rlog]
+            result.metrics['restart_penalties'] = [d.get('penalty_P', float('nan')) for d in rlog]
+            objs = [d['objective'] for d in rlog]
+            result.metrics['restart_spread_pct'] = (max(objs) / min(objs) - 1.0) * 100.0 if min(objs) > 0 else float('nan')
+        result.metrics['polish'] = getattr(self, '_da_polish', {})
+        result.metrics['objective_best_restart'] = min([d['objective'] for d in rlog]) if rlog else None
+
+        # Decomposition of the objective function at the optimum
+        S_f, G_f, P_f = self._decomposed_costs(free_changes)
+        s0 = self.cost0['spatial'] if self.cost0['spatial'] > 0 else 1.0
+        g0 = self.cost0['global'] if self.cost0['global'] > 0 else 1.0
+        p0 = self.cost0['penalty'] if self.cost0['penalty'] > 0 else 1.0
+        result.metrics['spatial_cost_final_obj'] = S_f
+        result.metrics['global_cost_final_obj'] = G_f
+        result.metrics['penalty_final_obj'] = P_f
+        result.metrics['spatial_over_init'] = S_f / s0
+        result.metrics['global_over_init'] = G_f / g0
+        result.metrics['penalty_over_init'] = P_f / p0
+        if self.gamma is not None:  # normalized mode
+            result.metrics['objective_spatial_part'] = self.beta * (S_f / s0)
+            result.metrics['objective_global_part'] = self.alpha * (G_f / g0)
+            result.metrics['objective_penalty_part'] = self.gamma * (P_f / p0)
+            result.metrics['objective_final'] = (result.metrics['objective_spatial_part']
+                                                + result.metrics['objective_global_part']
+                                                + result.metrics['objective_penalty_part'])
+            self.logger.info(f"Objective (normalized): {result.metrics['objective_final']:.6f} = "
+                             f"{result.metrics['objective_spatial_part']:.6f} (spatial) + "
+                             f"{result.metrics['objective_global_part']:.6f} (global) + "
+                             f"{result.metrics['objective_penalty_part']:.6f} (penalty)")
+        else:  # legacy mode
+            result.metrics['objective_spatial_part'] = (1.0 - self.alpha) * S_f
+            result.metrics['objective_global_part'] = self.alpha * G_f
+            result.metrics['objective_penalty_part'] = self.penalty * P_f
+            result.metrics['objective_final'] = (result.metrics['objective_spatial_part']
+                                                + result.metrics['objective_global_part']
+                                                + result.metrics['objective_penalty_part'])
         
         tot_spat = 0.0
         tot_glob = 0.0

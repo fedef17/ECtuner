@@ -385,13 +385,16 @@ class DataLoader2D(BaseDataLoader):
 
         if os.path.exists(cache_file):
             try:
-                ds_cached = xr.open_dataset(cache_file)
-                missing_vars = [var for var in variables if var not in ds_cached.data_vars]
-                if not missing_vars:
-                    self.logger.info(f"Loading all cached base maps for {self.exp} from {cache_file}")
-                    return {var: ds_cached[var] for var in variables}
+                with xr.open_dataset(cache_file) as ds_cached:
+                    missing_vars = [var for var in variables if var not in ds_cached.data_vars]
+                    if not missing_vars:
+                        self.logger.info(f"Loading all cached base maps for {self.exp} from {cache_file}")
+                        return {var: ds_cached[var].load() for var in variables}
 
-                self.logger.info(f"Cache missing variables. Extracting 2D maps for {self.exp} (this may take a while...)")
+                    # Keep cached vars in memory and CLOSE the file before
+                    # writing again: overwriting an open file fails (e.g. on NFS).
+                    ds_cached = {var: ds_cached[var].load() for var in variables if var in ds_cached.data_vars}
+                    self.logger.info(f"Cache missing variables. Extracting 2D maps for {self.exp} (this may take a while...)")
             except Exception as e:
                 self.logger.warning(f"Failed to read cache file {cache_file}: {e}. Recomputing base maps.")
                 ds_cached = None

@@ -36,12 +36,10 @@ def regrid_to_regular_smm_safe(ds_averaged, target_grid, method, raw_file_path, 
     if 'lat' in ds_averaged.coords and 'lon' in ds_averaged.coords and 'cell' not in ds_averaged.dims:
         return ds_averaged
 
-    ds_raw = xr.open_dataset(raw_file_path)
-    t_dim = 'time_counter' if 'time_counter' in ds_raw.dims else 'time'
-    source_grid = ds_raw.isel({t_dim: 0}) 
-
-    if 'lat' in source_grid.coords: source_grid.lat.attrs['units'] = 'degrees_north'
-    if 'lon' in source_grid.coords: source_grid.lon.attrs['units'] = 'degrees_east'
+    # Use the raw file PATH as source grid (as in ece-diags/check_run.py):
+    # an in-memory xarray Dataset breaks CDO's vertex/bounds parsing and
+    # makes ycon silently return all-NaN.
+    source_grid = raw_file_path
 
     try:
         weights = cdo_generate_weights(source_grid, target_grid=target_grid, method=method)
@@ -50,7 +48,17 @@ def regrid_to_regular_smm_safe(ds_averaged, target_grid, method, raw_file_path, 
         weights = cdo_generate_weights(source_grid, target_grid=target_grid, method='bil')
     
     regridder = Regridder(weights=weights)
-    return regridder.regrid(ds_averaged)
+    out = regridder.regrid(ds_averaged)
+
+    # Guard: ycon on a broken/unreadable source grid silently returns all-NaN.
+    import numpy as np
+    for v in out.data_vars:
+        if not np.isfinite(out[v].values).any():
+            raise ValueError(
+                f"regrid_to_regular_smm_safe: variable '{v}' is all-NaN after "
+                f"regridding with method={method!r} from {raw_file_path}."
+            )
+    return out
 
 def compute_slope_and_linearity_2d(y_m, y_ref, y_p, x_vals):
     """Linear regression on 3 points for every pixel"""
