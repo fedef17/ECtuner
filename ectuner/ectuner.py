@@ -169,6 +169,34 @@ def run_2d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
         beta_show = beta_val if beta_val is not None else 1.0 - alpha_val
         logger.info(f"Objective: alpha(G/G0) + beta(S/S0) + gamma(P/P0) with "
                     f"alpha={alpha_val}, beta={float(beta_show):g}, gamma={float(gamma_val):g}")
+    # g_qp mode (mode A) — explicit switch (spatial_tuning.mode='g_qp', or
+    # args.method='quadratic_qp' as an alias): the few global targets are
+    # ANCHORED by argmin(G/G0 + gamma*P/P0) under the box and then become a
+    # HARD constraint (G/G0 <= (1 + g_allowance_pct%) * G_anchor/G0); the
+    # spatial cost is minimized along that surface. The result carries
+    # n_alternatives equivalent parameter sets. Requires l2 (quadratic)
+    # costs; the legacy weighted/dual_annealing path is untouched.
+    mode_val = str(config.get('spatial_tuning.mode') or 'weighted').lower()
+    method_val = str(config.get('args.method') or 'dual_annealing').lower()
+    if mode_val == 'g_qp' or method_val in ('qp', 'quadratic_qp'):
+        if mode_val != 'g_qp':
+            logger.info(f"args.method='{method_val}' -> enabling spatial_tuning.mode 'g_qp'")
+        if tuner.metric != 'l2':
+            logger.info("g_qp mode uses quadratic cost forms: forcing metric='l2'.")
+            tuner.metric = 'l2'
+        tuner.gqp_mode = True
+        tuner.gqp_allowance = float(config.get('spatial_tuning.g_allowance_pct', 10.0))
+        tuner.gqp_n_alternatives = int(config.get('spatial_tuning.n_alternatives', 10))
+        if gamma_val is None:
+            gamma_val = 0.0
+            tuner.gamma = 0.0
+            logger.warning("g_qp mode: args.gamma not set -> the penalty P does not "
+                           "regularize the objective (uniqueness relies on box + G).")
+        logger.info(
+            f"g_qp mode: anchor = argmin G/G0 + {float(gamma_val):g}*(P/P0); then "
+            f"min S/S0 + {float(gamma_val):g}*(P/P0)  s.t.  "
+            f"G/G0 <= (1 + {tuner.gqp_allowance:g}%) * G_anchor/G0 "
+            f"-> {tuner.gqp_n_alternatives} alternative sets")
     # Optimizer robustness knobs (dual_annealing): number of stochastic
     # restarts (seeds base+i) and iterations per restart.
     tuner.maxiter_da = int(config.get('args.maxiter', 1000))

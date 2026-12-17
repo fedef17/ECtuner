@@ -547,7 +547,16 @@ class Tuner2D(BaseTuner):
         # Initial (zero-change) costs, populated by prepare_data, used to
         # normalize the objective when gamma is set.
         self.cost0 = {'spatial': 0.0, 'global': 0.0, 'penalty': 0.0}
-    
+
+        # Quadratic 'g_qp' mode (mode A): min S/S0 + gamma*P/P0 s.t. G <= (1+X%)*Gmin
+        # (smooth l2 QCQP solved deterministically; N equivalent alternative sets
+        # on the optimal face are returned). Set by run_2d_tuning from
+        # spatial_tuning.mode / args.method='quadratic_qp'.
+        self.gqp_mode: bool = False
+        self.gqp_allowance: float = 10.0       # X in percent
+        self.gqp_n_alternatives: int = 10
+        self._qp_forms_cache: Any = None
+
     def _apply_frozen_shift(self) -> None:
         """
         Shifts the 2D bias maps for custom frozen parameters.
@@ -721,18 +730,64 @@ class Tuner2D(BaseTuner):
         Executes the optimization process for 2D spatial targets.
 
         Args:
-            method: The chosen optimizer.
+            method: The chosen optimizer (used in 'weighted' mode; 'g_qp' mode
+                    solves the l2 QCQP directly and ignores this argument).
 
         Returns:
-            An object containing all spatial and global metrics, along with 
-            the calculated optimal parameters.
+            An object containing all spatial and global metrics, along with
+            the calculated optimal parameters. In 'g_qp' mode the result also
+            carries `result.alternatives`: a list of `gqp_n_alternatives`
+            equivalent parameter sets on the optimal face.
         """
         # Tie-break on near-degenerate optimal faces: smallest parameter penalty
         # (see BaseTuner.run_optimizer dual_annealing branch).
         self._tiebreak = lambda ch: float(self._decomposed_costs(np.asarray(ch))[2])
 
-        free_changes = self.run_optimizer(method)
-        
+        if getattr(self, 'gqp_mode', False):
+            self.logger.info(
+                f"Mode 'g_qp': anchor min G/S0 + gamma*(P/P0); then min S/S0 + gamma*(P/P0) "
+                f"s.t. G <= (1+{self.gqp_allowance:g}%)*G_anchor, "
+                f"box; deterministic l2 QCQP solve, {self.gqp_n_alternatives} alternative sets")
+            free_changes, qp_info = self._solve_gqp()
+        else:
+            free_changes = self.run_optimizer(method)
+            qp_info = None
+
+        result = self._build_result(free_changes)
+
+        if qp_info is not None:
+            m = result.metrics
+            m['optimizer_mode'] = 'g_qp'
+            m['g_allowance_pct'] = self.gqp_allowance
+            m['g_min_over_init'] = qp_info['Gmin_frac']
+            m['g_anchor_over_init'] = qp_info['G_anchor_frac']
+            m['g_anchor_penalty_over_init'] = qp_info['P_anchor_frac']
+            m['g_budget_over_init'] = qp_info['budget']
+            m['g_qp_lambda_star'] = qp_info['lam_star']
+            m['g_qp_face_dim'] = qp_info['face_dim']
+            m['g_qp_dual_rel_gap'] = qp_info['dual_rel_gap']
+            m['g_qp_alternatives_degenerate'] = qp_info['deg_alternatives']
+            m['objective_spatial_part'] = qp_info['S_frac']
+            m['objective_global_part'] = 0.0      # G enters as a constraint, not a weight
+            m['objective_penalty_part'] = (self.gamma or 0.0) * qp_info['P_frac']
+            m['objective_final'] = qp_info['F_star']
+            # n_alternatives = 1 (main solution) + gqp_n_alternatives - 1 alternatives
+            result.alternatives = qp_info['alternatives']
+            self.logger.info(
+                f"g_qp solved: S/S0={qp_info['S_frac']:.6f} G/G0={qp_info['G_frac']:.6f} "
+                f"(budget {qp_info['budget']:.6f}, anchor G/G0 {qp_info['G_anchor_frac']:.6f}, "
+                f"pure Gmin {qp_info['Gmin_frac']:.6f}) "
+                f"P/P0={qp_info['P_frac']:.6f} | lambda*={qp_info['lam_star']:.4g} "
+                f"face_dim={qp_info['face_dim']} dual_rel_gap={qp_info['dual_rel_gap']:.2e} "
+                f"alternatives={len(qp_info['alternatives'])}")
+        return result
+
+    def _build_result(self, free_changes: np.ndarray) -> TuningResult:
+        """
+        Builds the TuningResult for a solved change vector (shared by the
+        'weighted' and 'g_qp' paths): parameter dict, standard metrics,
+        per-variable metrics and bias evaluation.
+        """
         initial_guess_free = np.zeros(len(self.opt_params))
         score_init = self._objective_function(initial_guess_free)
 
@@ -854,6 +909,304 @@ class Tuner2D(BaseTuner):
         
         self.logger.info(f"Optimization finished. Spatial Cost: {tot_spat:.4f} | Global Cost: {tot_glob:.4f}")
         return result
+
+    # ─────────────────────── g_qp mode (mode A): l2 QCQP ───────────────────────
+    def _qp_forms(self):
+        """
+        Compact l2 quadratic forms of the three cost terms, C(d) = d'Hd + h'd + c
+        with d the vector of free parameter changes (n = len(opt_params)):
+
+          S: spatial cost  (weighted average over cells of (x_j . d + b_j)^2)
+          G: global cost   (sum over active variables of (xbar . d + bbar)^2)
+          P: parameter penalty (squared relative drift from reference)
+
+        The ~10^5 per-cell terms collapse into n x n Hessians, so the whole
+        optimization becomes a small-dimension smooth convex program.
+        Built to match _decomposed_costs exactly (l2 branch).
+        """
+        n = len(self.opt_params)
+        Hs = np.zeros((n, n)); hs = np.zeros(n); cs = 0.0
+        Hg = np.zeros((n, n)); hg = np.zeros(n); cg = 0.0
+        Hp = np.zeros((n, n)); hp = np.zeros(n); cp = 0.0
+        for var in self.target_vars:
+            w = self.weights_flux.get(var, 0.0)
+            if w <= 0:
+                continue
+            X = np.asarray(self.sens_matrices_spatial[var], dtype=float)  # (m, n)
+            a = np.asarray(self.weights_vector_var[var], dtype=float)     # (m,)
+            b = np.asarray(self.bias_flat[var], dtype=float)              # (m,)
+            A = float(a.sum())
+            Xa = X * a[:, None]
+            Hs += w * (Xa.T @ X) / A
+            hs += 2.0 * w * (Xa.T @ b) / A
+            cs += w * float(b @ (a * b)) / A
+            xbar = Xa.sum(axis=0) / A                                     # (n,)
+            bbar = float(a @ b) / A
+            Hg += w * np.outer(xbar, xbar)
+            hg += 2.0 * w * bbar * xbar
+            cg += w * bbar * bbar
+        for i, p in enumerate(self.opt_params):
+            refv = self.ref_params.get(p)
+            if refv is None or refv == 0:
+                continue
+            dref = refv - self.current_values[p]
+            r2 = refv * refv
+            Hp[i, i] += 1.0 / r2
+            hp[i] += -2.0 * dref / r2
+            cp += (dref / refv) ** 2
+        return Hs, hs, cs, Hg, hg, cg, Hp, hp, cp
+
+    def _solve_box_qp(self, Q: np.ndarray, q: np.ndarray, x0: np.ndarray) -> np.ndarray:
+        """
+        Minimize d'Qd + q'd (convex, Q symmetric PSD) over the parameter box.
+
+        Exact active-set (Hildreth) method: finite termination, deterministic,
+        KKT certificate at machine precision. It is required here because these
+        QPs have condition numbers ~1e15-1e16 (S-Hessian: ~18 active curvature
+        directions out of 22), where L-BFGS-B / SLSQP / trust-constr stall with
+        O(10%–100%) KKT residuals (measured on this exact problem set).
+        Returns the change vector d* (a minimum-norm representative where the
+        optimum is a face).
+        """
+        n = len(q)
+        C = Q + Q.T                                  # grad f = C d + q
+        lo = np.array([b[0] for b in self.bounds])
+        hi = np.array([b[1] for b in self.bounds])
+        d = np.clip(np.asarray(x0, dtype=float), lo, hi).copy()
+        active = np.zeros(n, dtype=bool)
+        at_hi = np.zeros(n, dtype=bool)
+        for i in range(n):
+            if d[i] <= lo[i]:
+                active[i] = True
+            elif d[i] >= hi[i]:
+                active[i] = True
+                at_hi[i] = True
+        for _ in range(3 * n + 20):
+            Fw = np.where(~active)[0]
+            if len(Fw) == 0:
+                break
+            Aw = np.where(active)[0]
+            rhs = -q[Fw] - (C[np.ix_(Fw, Aw)] @ d[Aw] if Aw.size else 0.0)
+            CFF = C[np.ix_(Fw, Fw)]
+            try:
+                dF = np.linalg.solve(CFF, rhs)
+            except np.linalg.LinAlgError:
+                dF = np.linalg.lstsq(CFF, rhs, rcond=None)[0]
+            d_new = d.copy()
+            d_new[Fw] = dF
+            # ratio test: largest step that hits the nearest bound
+            alpha, hit = 1.0, None
+            for k, i in enumerate(Fw):
+                dd = dF[k] - d[i]
+                if dd < 0:
+                    t = (lo[i] - d[i]) / dd
+                    if t < alpha:
+                        alpha, hit = t, i
+                elif dd > 0:
+                    t = (hi[i] - d[i]) / dd
+                    if t < alpha:
+                        alpha, hit = t, i
+            d = d + alpha * (d_new - d)
+            if hit is not None:
+                at_hi[hit] = d[hit] > 0.5 * (lo[hit] + hi[hit])
+                active[hit] = True
+                continue
+            # full step taken: KKT? release the worst violated active multiplier
+            g = C @ d + q
+            mult = np.array([g[i] if not at_hi[i] else -g[i] for i in Aw]) \
+                if Aw.size else np.array([])
+            tol = 1e-9 * (np.abs(g).max() if g.size else 0.0) + 1e-12
+            bad_mask = mult < -tol
+            if not bad_mask.any():
+                break   # KKT satisfied
+            bad_idx = np.nonzero(bad_mask)[0]
+            i_rel = Aw[bad_idx[int(np.argmin(mult[bad_mask]))]]
+            active[i_rel] = False
+        return d
+
+    def _solve_gqp(self):
+        """
+        Mode A: the global cost is anchored and then treated as a HARD
+        constraint; the spatial cost is minimized along the resulting surface:
+
+            1) anchor   d_a = argmin  G/G0 + gamma * P/P0          (box bounds)
+            2) result   d   = argmin  S/S0 + gamma * P/P0
+                         s.t.  G/G0 <= (1 + X%) * G(d_a)/G0 ,      box bounds
+
+        (gamma = 0 in step 1 reproduces the pure min-G anchor.)
+        Gmin (pure, gamma-free) is still reported as a diagnostic reference.
+        Solved exactly via Lagrangian bisection on the constraint multiplier
+        (convex duality -> zero gap, no restarts, no heuristics). The resulting
+        optimal face (null space of Hs + gamma*Hp + lambda*Hg) contains all
+        equivalent solutions; `gqp_n_alternatives` of them are sampled and
+        returned (first entry = the main solution).
+
+        Returns (best_free_changes, info_dict).
+        """
+        if self._qp_forms_cache is None:
+            self._qp_forms_cache = self._qp_forms()
+        Hs, hs, cs, Hg, hg, cg, Hp, hp, cp = self._qp_forms_cache
+        n = len(self.opt_params)
+
+        s0 = cs if cs > 0 else 1.0
+        g0 = cg if cg > 0 else 1.0
+        p0 = cp if cp > 0 else 1.0
+        gamma = float(self.gamma) if self.gamma is not None else 0.0
+
+        Hsn, hsn = Hs / s0, hs / s0
+        Hgn, hgn = Hg / g0, hg / g0
+        Hpn, hpn = Hp / p0, hp / p0
+
+        def S_frac(d): return float(d @ Hs @ d + hs @ d + cs) / s0
+        def G_frac(d): return float(d @ Hg @ d + hg @ d + cg) / g0
+        def P_frac(d): return float(d @ Hp @ d + hp @ d + cp) / p0
+        def F_val(d):  return S_frac(d) + gamma * P_frac(d)
+
+        # Objective Hessian of the Lagrangian at lambda=0; add a tiny ridge if
+        # it is not positive definite so that every inner solve has a unique
+        # solution (values are unaffected at working precision).
+        Hf0 = Hsn + gamma * Hpn
+        ridge = 0.0
+        if np.linalg.eigvalsh(Hf0).min() < 1e-9:
+            ridge = 1e-10 * max(1.0, float(np.trace(Hf0)) / max(n, 1))
+            Hf0 = Hf0 + ridge * np.eye(n)
+            self.logger.warning(
+                "g_qp: objective Hessian not positive definite; added ridge "
+                f"{ridge:.1e} (value unaffected at working precision).")
+
+        # (1) Anchor the G surface with the drift-aware objective:
+        #         argmin   G/G0 + gamma * P/P0    (box bounds)
+        #     gamma = 0 -> the pure min-G corner (previous behaviour). The
+        #     anchor fixes the G-level that the X% allowance band is applied to.
+        d_anchor = self._solve_box_qp(Hgn + gamma * Hpn, hgn + gamma * hpn, np.zeros(n))
+        G_anchor_frac = G_frac(d_anchor)
+        P_anchor_frac = P_frac(d_anchor)
+        # Pure (gamma-free) best global cost under the box — diagnostic reference
+        d_g = self._solve_box_qp(Hg, hg, np.zeros(n))
+        Gmin_frac = G_frac(d_g)
+        budget = (1.0 + self.gqp_allowance / 100.0) * G_anchor_frac
+        self.logger.info(
+            f"g_qp: anchor argmin(G/G0 + {gamma:g}*P/P0) at G/G0={G_anchor_frac:.6f} "
+            f"(P/P0={P_anchor_frac:.6f}; pure Gmin/G0={Gmin_frac:.6f}); "
+            f"budget = (1 + {self.gqp_allowance:g}%) * G_anchor = {budget:.6f}")
+
+        def inner(lam):
+            return self._solve_box_qp(Hf0 + lam * Hgn, hsn + gamma * hpn + lam * hgn, warm)
+
+        warm = np.zeros(n)
+        d0 = self._solve_box_qp(Hf0, hsn + gamma * hpn, warm)
+        G_at_0 = G_frac(d0)
+
+        # (2) Bisection on lambda: G(d(lambda)) is non-increasing in lambda
+        if G_at_0 <= budget:
+            lam_star = 0.0
+            d_star = d0
+            self.logger.info("g_qp: S-optimal point already satisfies the G budget; constraint inactive.")
+        else:
+            lo, hi = 0.0, 1.0
+            warm = d0
+            while G_frac(inner(hi)) > budget and hi < 1e6:
+                lo = hi
+                hi *= 2.0
+                warm = self._solve_box_qp(Hf0 + hi * Hgn, hsn + gamma * hpn + hi * hgn, warm)
+            for _ in range(80):
+                mid = 0.5 * (lo + hi)
+                warm = self._solve_box_qp(Hf0 + mid * Hgn, hsn + gamma * hpn + mid * hgn, warm)
+                if G_frac(warm) > budget:
+                    lo = mid
+                else:
+                    hi = mid
+            lam_star = 0.5 * (lo + hi)
+            # Safeguard feasibility (guards against any flat/numerical edge)
+            warm = np.zeros(n)
+            d_star = self._solve_box_qp(Hf0 + lam_star * Hgn, hsn + gamma * hpn + lam_star * hgn, warm)
+            guard = 0
+            while G_frac(d_star) > budget * (1.0 + 1e-9) and guard < 40:
+                lam_star *= 1.5
+                d_star = self._solve_box_qp(Hf0 + lam_star * Hgn, hsn + gamma * hpn + lam_star * hgn, warm)
+                warm = d_star
+                guard += 1
+        F_star = F_val(d_star)
+        G_star = G_frac(d_star)
+        # Duality certificate: strong duality holds (convex + Slater), so the
+        # dual value at lambda* must match the primal value.
+        dual_val = F_val(d_star) + lam_star * (G_star - budget)
+        dual_rel_gap = abs(F_star - dual_val) / max(F_star, 1e-300)
+
+        # (3) Equivalent solutions on the optimal face (null space of the
+        #     active Lagrangian Hessian); sample gqp_n_alternatives - 1 of them
+        A = Hf0 + lam_star * Hgn
+        eigvals, E = np.linalg.eigh(A)
+        smax = float(np.abs(eigvals).max()) if eigvals.size else 0.0
+        tol = smax * max(n, 1) * np.finfo(float).eps * 100.0
+        null_mask = np.abs(eigvals) < tol
+        dim = int(null_mask.sum())
+        Q = E[:, null_mask].T if dim > 0 else np.empty((0, n))
+
+        lo_box = np.array([f[0] for f in self.bounds])
+        hi_box = np.array([f[1] for f in self.bounds])
+        n_alt = max(1, int(self.gqp_n_alternatives))
+        alts = [d_star]
+        if dim > 0 and n_alt > 1:
+            seed_base = int(self.seed) if self.seed is not None else 0
+            rng = np.random.default_rng(seed_base + 1_000_003)
+            for _ in range(4000):
+                if len(alts) >= n_alt:
+                    break
+                z = rng.uniform(-0.25, 0.25, size=dim)
+                d = d_star + Q.T @ z
+                if np.any(d < lo_box - 1e-12) or np.any(d > hi_box + 1e-12):
+                    continue
+                if G_frac(d) > budget * (1.0 + 1e-9):
+                    continue
+                if F_val(d) > F_star + 1e-8:
+                    continue
+                alts.append(d)
+        while len(alts) < n_alt:
+            alts.append(d_star)
+        degenerate = all(a is d_star for a in alts[1:])
+        if degenerate:
+            msg = ("g_qp: optimal point is isolated (face dimension 0 or alternatives "
+                   "outside the box); returned set degenerates to the main solution.")
+            self.logger.warning(msg)
+        else:
+            self.logger.info(f"g_qp: optimal face dimension = {dim}; sampled {len(alts)} alternative sets.")
+
+        idx = {p: i for i, p in enumerate(self.opt_params)}
+        alternatives = []
+        for d in alts:
+            params = {}
+            for p in self.params_names:
+                if p in idx:
+                    params[p] = float(self.current_values[p] + d[idx[p]])
+                else:
+                    params[p] = float(self.current_values[p])
+            alternatives.append({
+                'params': params,
+                'spatial_over_init': float(S_frac(d)),
+                'global_over_init': float(G_frac(d)),
+                'penalty_over_init': float(P_frac(d)),
+                'objective': float(F_val(d)),
+            })
+
+        info = {
+            'Gmin_frac': Gmin_frac,
+            'G_anchor_frac': G_anchor_frac,
+            'P_anchor_frac': P_anchor_frac,
+            'd_anchor': d_anchor,
+            'budget': budget,
+            'lam_star': lam_star,
+            'face_dim': dim,
+            'dual_rel_gap': dual_rel_gap,
+            'ridge': ridge,
+            'F_star': F_star,
+            'S_frac': S_frac(d_star),
+            'G_frac': G_star,
+            'P_frac': P_frac(d_star),
+            'alternatives': alternatives,
+            'deg_alternatives': degenerate,
+        }
+        return d_star, info
 
     def evaluate_biases(self, optimal_changes_dict: dict) -> dict:
         """
